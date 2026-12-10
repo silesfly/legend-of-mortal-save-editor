@@ -20,7 +20,7 @@ function resolvePlaywright() {
 const { chromium } = resolvePlaywright();
 
 const ROOT = path.resolve(__dirname, '..');
-const DIST = path.join(ROOT, 'dist', 'LegendOfMortalSaveEditor-v1.0.1.html');
+const DIST = path.join(ROOT, 'dist', 'LegendOfMortalSaveEditor-v1.0.2.html');
 const CLI = path.join(ROOT, 'lom_editor.py');
 
 const HANZI = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
@@ -127,8 +127,16 @@ async function modeA(browser) {
     else ok('A: tab ' + tab + ' active');
   }
 
-  // preset
+  // preset + v1.0.6001.4 tags picker
   await page.click('#tab-summary');
+  const tagBadgeBefore = await page.$eval('#tags-count-badge', (el) => el.textContent.trim()).catch(() => '');
+  if (tagBadgeBefore !== '2 / 10') fail('A: expected initial tags badge 2 / 10, got ' + tagBadgeBefore);
+  else ok('A: initial tags badge 2 / 10');
+  await page.click('[data-tag-toggle="girl7"]');
+  await page.waitForTimeout(150);
+  const tagBadgeAfter = await page.$eval('#tags-count-badge', (el) => el.textContent.trim()).catch(() => '');
+  if (tagBadgeAfter !== '3 / 10') fail('A: expected tags badge 3 / 10 after toggle, got ' + tagBadgeAfter);
+  else ok('A: tags badge updated to 3 / 10');
   await page.click('[data-preset="rich_start"]');
   await page.waitForTimeout(200);
   await page.click('#tab-diff');
@@ -171,6 +179,10 @@ async function modeA(browser) {
         })(j);
         if (money !== 99999) fail('A: money expected 99999, got ' + money);
         else ok('A: downloaded save money=99999');
+        const dlTags = j && j.summary && j.summary.tags;
+        if (!Array.isArray(dlTags) || !dlTags.includes('girl7') || dlTags.length !== 3) {
+          fail('A: downloaded save tags mismatch: ' + JSON.stringify(dlTags));
+        } else ok('A: downloaded save tags=' + dlTags.join(','));
       } catch (e) {
         fail('A: inspect JSON parse error: ' + e.message);
       }

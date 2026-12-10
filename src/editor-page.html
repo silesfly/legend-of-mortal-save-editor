@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>활협전 세이브 에디터 v1.0.1</title>
+<title>활협전 세이브 에디터 v1.0.2</title>
 <style>
 *{box-sizing:border-box}
 :root{
@@ -240,6 +240,50 @@ tbody tr:hover{background:var(--paper-2)}
   .actions .btn{flex:1 1 auto}
   main{padding:12px}
   .card{padding:12px}
+}
+
+.tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid rgba(0, 0, 0, .14);
+  cursor: pointer;
+}
+.tag-pill .tag-x {
+  opacity: .8;
+  font-weight: 700;
+}
+.tag-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+  transition: transform .08s ease, box-shadow .12s ease;
+}
+.tag-chip:hover {
+  transform: translateY(-1px);
+}
+.tag-chip.active {
+  border-color: transparent;
+  font-weight: 600;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, .16);
+}
+.tags-selected-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 28px;
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
 }
 </style>
 <style id="hyup-unified-skin">
@@ -568,7 +612,7 @@ html[data-hyup-skin="m1"] :focus-visible {
 
 <header class="topbar">
   <div class="brand">
-    <span class="title">활협전 세이브 에디터 v1.0.1</span>
+    <span class="title">활협전 세이브 에디터 v1.0.2</span>
     <span id="status-badge" class="badge">대기</span>
     <span id="dirty-badge" class="badge dirty hidden">변경됨</span>
     <span id="kind-badge" class="badge">세이브 없음</span>
@@ -666,6 +710,16 @@ html[data-hyup-skin="m1"] :focus-visible {
       <h2>파생 전투 · 수련 미리보기</h2>
       <div id="derived-grid"></div>
     </div>
+    <div id="save-tags-card" class="card">
+      <h2>꼬리표 <span id="tags-count-badge" class="badge">0 / 10</span></h2>
+      <div class="toolbar">
+        <div id="tag-group-tabs" class="chips"></div>
+        <button id="btn-clear-tags" class="btn ghost" type="button">꼬리표 초기화</button>
+      </div>
+      <div id="tags-selected" class="tags-selected-wrap"></div>
+      <div id="tags-catalog" class="chips"></div>
+    </div>
+
   </section>
 
   <!-- 능력치 · 문파 -->
@@ -828,8 +882,10 @@ html[data-hyup-skin="m1"] :focus-visible {
           <input id="legend-story-count" type="number" min="0" step="1">
         </div>
       </div>
+      <div id="legend-tags-preview" class="tags-selected-wrap" style="margin-top:10px"></div>
       <div class="actions-row">
         <button id="btn-apply-legend" class="btn primary" type="button">결말 정보 적용</button>
+        <button id="btn-edit-legend-tags" class="btn" type="button">꼬리표 편집으로 이동</button>
       </div>
     </div>
   </section>

@@ -151,23 +151,31 @@ namespace LegendOfMortalSaveEditor.Tests
         private static void Test_DiscoverSaves()
         {
             string dir = NewTempSubdir(Path.GetTempPath(), "d");
-            string valid  = Path.Combine(dir, "slot1.dat");
-            string valid2 = Path.Combine(dir, "slot2.DAT");
-            string bak    = Path.Combine(dir, "slot1.dat.backup-old.bak");
+            string valid  = Path.Combine(dir, "Save_100.dat");
+            string valid2 = Path.Combine(dir, "Legend_060.dat");
+            string valid3 = Path.Combine(dir, "slot2.DAT");
+            string bak    = Path.Combine(dir, "Save_100.dat.backup-old.bak");
             File.WriteAllBytes(valid,  BuildMinimalSave("Mortal.Core.GameSave"));
-            File.WriteAllBytes(valid2, BuildMinimalSave("Mortal.Core.UniverseSave"));
+            File.WriteAllBytes(valid2, BuildMinimalSave("Mortal.Core.LegendSave"));
+            File.WriteAllBytes(valid3, BuildMinimalSave("Mortal.Core.UniverseSave"));
             File.WriteAllBytes(bak,    new byte[] { 1, 2, 3 });
 
             List<SaveSlotInfo> found = SaveStore.DiscoverSaves(dir);
             int datCount = 0, bakCount = 0;
+            bool sawSave100 = false, sawLegend060 = false;
             for (int i = 0; i < found.Count; i++)
             {
                 string p = found[i].Path;
-                string lowerName = Path.GetFileName(p).ToLowerInvariant();
+                string name = Path.GetFileName(p);
+                string lowerName = name.ToLowerInvariant();
                 if (lowerName.EndsWith(".bak")) bakCount++;
                 else if (lowerName.EndsWith(".dat")) datCount++;
+                if (string.Equals(name, "Save_100.dat", StringComparison.OrdinalIgnoreCase)) sawSave100 = true;
+                if (string.Equals(name, "Legend_060.dat", StringComparison.OrdinalIgnoreCase)) sawLegend060 = true;
             }
-            if (datCount < 2) throw new Exception("Expected >=2 .dat slots, got " + datCount);
+            if (datCount < 3) throw new Exception("Expected >=3 .dat slots, got " + datCount);
+            if (!sawSave100) throw new Exception("DiscoverSaves must include Save_100.dat (v1.0.6001.3+ 100 slots)");
+            if (!sawLegend060) throw new Exception("DiscoverSaves must include Legend_060.dat (v1.0.6001.3+ 60 legend books)");
             if (bakCount != 0) throw new Exception("DiscoverSaves must skip .bak files (saw " + bakCount + ")");
         }
 

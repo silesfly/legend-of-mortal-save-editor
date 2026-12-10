@@ -132,6 +132,12 @@ test('Catalog: sizes and language cleanliness', () => {
   assert.equal(sp2002 && sp2002.name, '공동 마갈락',
     'v1.0.6001.2 SpecialItem #2002 name must be 공동 마갈락');
   const sp1008 = C.specialItems.find(x => String(x.id) === '1008');
+  assert.ok(Array.isArray(C.saveTagGroups) && C.saveTagGroups.length === 7, 'saveTagGroups must have 7 official groups');
+  assert.ok(Array.isArray(C.saveTags) && C.saveTags.length === 78, 'saveTags must have 78 official tags');
+  assert.equal(C.meta && C.meta.gameVersion, '1.0.6001.4', 'Catalog meta.gameVersion must be 1.0.6001.4');
+  assert.equal(C.meta && C.meta.maxTagCount, 10, 'Catalog meta.maxTagCount must be 10');
+  const t2103 = (C.talents || []).find((x) => x.id === '2103');
+  assert.ok(t2103 && String(t2103.desc || '').includes('축기 1 이상'), 'Talent #2103 일지신통 must reflect v1.0.6001.3+ 축기 1 이상');
   assert.ok(sp1008 && String(sp1008.desc || '').includes('낡은 종이 한 장'),
     'v1.0.6001.2 SpecialItem #1008 desc must mention 낡은 종이 한 장');
 });
@@ -288,4 +294,168 @@ test('Real saves: parseNrbf -> serializeNrbf byte-identical + round-trip', (t) =
     assert.equal(doValidate(s2).ok, true, fname + ': edited state must validate');
     verifyFn(s2);
   }
+});
+
+
+test('v1.0.6001.4 Tags: GameSave & LegendSave roundtrip, diff, and max-10 guard', () => {
+  const gsBytes = editor.createDemoSaveBytes('GameSave');
+  const gs = editor.loadSaveBuffer(gsBytes, 'Save_100.dat');
+  assert.deepEqual(gs.tags, ['sister1', 'event1']);
+  gs.tags = ['sister1', 'girl7', 'event11'];
+  const diff = doDiff(gs);
+  assert.ok(diff.some((d) => d.section === '꼬리표' && d.key === 'Tags'), 'Tags change must appear in diff');
+  assert.equal(doValidate(gs).ok, true);
+  const gsOut = doExport(gs);
+  const gsReloaded = editor.loadSaveBuffer(gsOut, 'Save_100.dat');
+  assert.deepEqual(gsReloaded.tags, ['sister1', 'girl7', 'event11']);
+
+  // >10 tags must fail validation
+  const bad = editor.loadSaveBuffer(gsBytes, 'Save_100.dat');
+  bad.tags = ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10', 't11'];
+  assert.equal(doValidate(bad).ok, false, '11 tags must fail validate()');
+
+  // LegendSave tags roundtrip
+  const lsBytes = editor.createDemoSaveBytes('LegendSave');
+  const ls = editor.loadSaveBuffer(lsBytes, 'Legend_060.dat');
+  assert.equal(ls.kind, 'LegendSave');
+  assert.deepEqual(ls.tags, ['end', 'girl7']);
+  ls.tags = ['end', 'girl4', 'lock'];
+  const lsOut = doExport(ls);
+  const lsReloaded = editor.loadSaveBuffer(lsOut, 'Legend_060.dat');
+  assert.deepEqual(lsReloaded.tags, ['end', 'girl4', 'lock']);
+});
+
+
+test('v1.0.6001.4 NRBF edge cases: shared string element & ClassWithId metadata isolation', () => {
+  const codec = nrbf;
+  const REC = codec.REC;
+
+  // Case 1: another field holds MemberReference to a BinaryObjectString inside Tags._items
+  const lsBytes = editor.createDemoSaveBytes('LegendSave');
+  const doc1 = codec.parseNrbf(lsBytes);
+  const root1 = doc1.byId[doc1.header.rootId];
+  const tagsList1 = codec.resolveRef(doc1, codec.getObjFields(doc1, root1).Tags);
+  const tagsArr1 = codec.resolveRef(doc1, codec.getObjFields(doc1, tagsList1)._items);
+  const firstTagStr = tagsArr1.elements.find((el) => el && el.recordType === REC.BinaryObjectString);
+  assert.ok(firstTagStr && firstTagStr.objectId, 'demo LegendSave must have BinaryObjectString tag');
+  const sharedTagText = firstTagStr.value;
+  // Point EndKey to the exact same BinaryObjectString via MemberReference
+  const endKeyIdx = root1.classInfo.memberNames.findIndex((n) => (typeof n === 'string' ? n : n.value) === 'EndKey');
+  assert.ok(endKeyIdx >= 0);
+  root1.memberValues[endKeyIdx] = { recordType: REC.MemberReference, kind: 'ref', idRef: firstTagStr.objectId };
+  const seededBytes = codec.serializeNrbf(doc1);
+
+  // Now edit Tags via setStringListField (removing sharedTagText from Tags)
+  const doc1b = codec.parseNrbf(seededBytes);
+  const root1b = doc1b.byId[doc1b.header.rootId];
+  codec.setStringListField(doc1b, root1b, 'Tags', ['lock']);
+  const editedBytes1 = codec.serializeNrbf(doc1b);
+  const doc1c = codec.parseNrbf(editedBytes1);
+  const root1c = doc1c.byId[doc1c.header.rootId];
+  assert.deepEqual(codec.getStringList(doc1c, codec.getObjFields(doc1c, root1c).Tags), ['lock']);
+  const endKeyVal = codec.resolveRef(doc1c, codec.getObjFields(doc1c, root1c).EndKey);
+  assert.equal(endKeyVal && endKeyVal.value, sharedTagText, 'shared string MemberReference must remain resolvable');
+
+  // Case 2a & 2b: pre-v1.0.6001.3 ClassWithMembersAndTypes (no Tags) + sibling ClassWithId
+  function buildPre60013Pair() {
+    const baseDoc = codec.parseNrbf(editor.createDemoSaveBytes('LegendSave'));
+    const baseRoot = baseDoc.byId[baseDoc.header.rootId];
+    const tIdx = baseRoot.classInfo.memberNames.findIndex((n) => (typeof n === 'string' ? n : n.value) === 'Tags');
+    assert.ok(tIdx >= 0);
+    // Strip Tags from schema + values to simulate pre-v1.0.6001.3 LegendSave
+    baseRoot.classInfo.memberNames.splice(tIdx, 1);
+    baseRoot.classInfo.memberCount = baseRoot.classInfo.memberNames.length;
+    baseRoot.memberTypeInfo.binaryTypes.splice(tIdx, 1);
+    baseRoot.memberTypeInfo.additionalInfos.splice(tIdx, 1);
+    baseRoot.memberValues.splice(tIdx, 1);
+
+    // Add a sibling ClassWithId referencing baseRoot.objectId
+    const sibOid = codec.nextObjectId(baseDoc);
+    const sibRec = {
+      recordType: REC.ClassWithId,
+      kind: 'object',
+      objectId: sibOid,
+      metadataId: baseRoot.objectId,
+      memberValues: baseRoot.memberValues.map((v) => Object.assign({}, v))
+    };
+    baseDoc.byId[sibOid] = sibRec;
+    // Insert right before MessageEnd
+    baseDoc.records.splice(baseDoc.records.length - 1, 0, sibRec);
+    return { bytes: codec.serializeNrbf(baseDoc), primaryId: baseRoot.objectId, siblingId: sibOid };
+  }
+
+  // Case 2a: append Tags to primary ClassWithMembersAndTypes -> sibling ClassWithId must NOT be corrupted
+  const pairA = buildPre60013Pair();
+  const docA = codec.parseNrbf(pairA.bytes);
+  codec.setStringListField(docA, docA.byId[pairA.primaryId], 'Tags', ['girl7']);
+  const bytesA = codec.serializeNrbf(docA);
+  const docA2 = codec.parseNrbf(bytesA);
+  assert.deepEqual(codec.getStringList(docA2, codec.getObjFields(docA2, docA2.byId[pairA.primaryId]).Tags), ['girl7']);
+  assert.equal(codec.getObjFields(docA2, docA2.byId[pairA.siblingId]).Tags, undefined, 'sibling must keep pre-6001.3 schema');
+
+  // Case 2b: append Tags directly to sibling ClassWithId -> target promoted independently, primary untouched
+  const pairB = buildPre60013Pair();
+  const docB = codec.parseNrbf(pairB.bytes);
+  codec.setStringListField(docB, docB.byId[pairB.siblingId], 'Tags', ['girl4']);
+  const bytesB = codec.serializeNrbf(docB);
+  const docB2 = codec.parseNrbf(bytesB);
+  assert.deepEqual(codec.getStringList(docB2, codec.getObjFields(docB2, docB2.byId[pairB.siblingId]).Tags), ['girl4']);
+  assert.equal(codec.getObjFields(docB2, docB2.byId[pairB.primaryId]).Tags, undefined, 'primary template must stay untouched');
+});
+
+
+test('v1.0.6001.4 NRBF inline edge cases: inline _items array & inline shared List<string>', () => {
+  const codec = nrbf;
+  const REC = codec.REC;
+
+  // Case A: Tags._items is an INLINE ArraySingleString (removed from top-level records)
+  // and EndKey references a BinaryObjectString defined inside that inline array.
+  const docA = codec.parseNrbf(editor.createDemoSaveBytes('LegendSave'));
+  const rootA = docA.byId[docA.header.rootId];
+  const tagsListA = codec.resolveRef(docA, codec.getObjFields(docA, rootA).Tags);
+  const tagsArrA = codec.resolveRef(docA, codec.getObjFields(docA, tagsListA)._items);
+  const firstStrA = tagsArrA.elements.find((el) => el && el.recordType === REC.BinaryObjectString);
+  const sharedTextA = firstStrA.value;
+  // Move tagsArrA inline into tagsListA._items
+  docA.records = docA.records.filter((r) => r !== tagsArrA);
+  const itemsIdxA = tagsListA.classInfo.memberNames.findIndex((n) => (typeof n === 'string' ? n : n.value) === '_items');
+  tagsListA.memberValues[itemsIdxA] = tagsArrA;
+  const ekIdxA = rootA.classInfo.memberNames.findIndex((n) => (typeof n === 'string' ? n : n.value) === 'EndKey');
+  rootA.memberValues[ekIdxA] = { recordType: REC.MemberReference, kind: 'ref', idRef: firstStrA.objectId };
+  const seededA = codec.serializeNrbf(docA);
+
+  const docA2 = codec.parseNrbf(seededA);
+  const rootA2 = docA2.byId[docA2.header.rootId];
+  codec.setStringListField(docA2, rootA2, 'Tags', ['lock']);
+  const editedA = codec.serializeNrbf(docA2);
+  const docA3 = codec.parseNrbf(editedA);
+  const rootA3 = docA3.byId[docA3.header.rootId];
+  assert.deepEqual(codec.getStringList(docA3, codec.getObjFields(docA3, rootA3).Tags), ['lock']);
+  assert.equal(codec.resolveRef(docA3, codec.getObjFields(docA3, rootA3).EndKey).value, sharedTextA);
+
+  // Case B: Tags itself is an INLINE List<string> referenced by another field via MemberReference
+  const docB = codec.parseNrbf(editor.createDemoSaveBytes('LegendSave'));
+  const rootB = docB.byId[docB.header.rootId];
+  const tagsListB = codec.resolveRef(docB, codec.getObjFields(docB, rootB).Tags);
+  const origTagsB = codec.getStringList(docB, tagsListB).slice();
+  // Move tagsListB inline into rootB.Tags
+  docB.records = docB.records.filter((r) => r !== tagsListB);
+  const tagsIdxB = rootB.classInfo.memberNames.findIndex((n) => (typeof n === 'string' ? n : n.value) === 'Tags');
+  rootB.memberValues[tagsIdxB] = tagsListB;
+  // Add an alias field pointing to tagsListB.objectId via MemberReference
+  rootB.classInfo.memberNames.push({ raw: null, value: 'AliasTags' });
+  rootB.classInfo.memberCount = rootB.classInfo.memberNames.length;
+  rootB.memberTypeInfo.binaryTypes.push(codec.BT.SystemClass);
+  rootB.memberTypeInfo.additionalInfos.push({ className: { raw: null, value: codec.STRING_LIST_CLS } });
+  rootB.memberValues.push({ recordType: REC.MemberReference, kind: 'ref', idRef: tagsListB.objectId });
+  const seededB = codec.serializeNrbf(docB);
+
+  const docB2 = codec.parseNrbf(seededB);
+  const rootB2 = docB2.byId[docB2.header.rootId];
+  codec.setStringListField(docB2, rootB2, 'Tags', ['girl7']);
+  const editedB = codec.serializeNrbf(docB2);
+  const docB3 = codec.parseNrbf(editedB);
+  const rootB3 = docB3.byId[docB3.header.rootId];
+  assert.deepEqual(codec.getStringList(docB3, codec.getObjFields(docB3, rootB3).Tags), ['girl7']);
+  assert.deepEqual(codec.getStringList(docB3, codec.getObjFields(docB3, rootB3).AliasTags), origTagsB, 'aliased inline List<string> must stay intact');
 });

@@ -140,6 +140,38 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(before, sha256_file(save1),
                          "file must remain untouched on refusal")
 
+
+    def test_v1060014_slots_and_tags_cli(self):
+        # Save_021..Save_100 and Legend_060 accepted; Save_101 / Save_000 rejected
+        s100 = self.tmp / "Save_100.dat"
+        l060 = self.tmp / "Legend_060.dat"
+        s100.write_bytes(lom_editor.build_demo_save_bytes("GameSave"))
+        l060.write_bytes(lom_editor.build_demo_save_bytes("LegendSave"))
+        self.assertTrue(lom_editor.safe_resolve(str(s100)))
+        self.assertTrue(lom_editor.safe_resolve(str(l060)))
+        disc = lom_editor.discover(str(self.tmp))
+        names = [s["name"] for s in disc["slots"]]
+        self.assertIn("Save_100.dat", names)
+        self.assertIn("Legend_060.dat", names)
+        self.assertIsNone(lom_editor._SAVE_NAME_RE.match("Save_000.dat"))
+        self.assertIsNone(lom_editor._SAVE_NAME_RE.match("Save_101.dat"))
+
+        # Edit tags on Save_100.dat and Legend_060.dat via CLI
+        r = run_cli(["edit", str(s100), "--tags", "sister1,girl7,event11"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r_ins = run_cli(["inspect", str(s100), "--json"])
+        self.assertEqual(r_ins.returncode, 0, r_ins.stderr)
+        self.assertEqual(json.loads(r_ins.stdout)["summary"]["tags"], ["sister1", "girl7", "event11"])
+
+        r2 = run_cli(["edit", str(l060), "--tags", "end,girl4"])
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        r2_ins = run_cli(["inspect", str(l060), "--json"])
+        self.assertEqual(json.loads(r2_ins.stdout)["summary"]["tags"], ["end", "girl4"])
+
+        # >10 tags rejected
+        r_bad = run_cli(["edit", str(s100), "--tags", ",".join(f"tag{i}" for i in range(11))])
+        self.assertNotEqual(r_bad.returncode, 0)
+
     def test_safe_resolve_rejects(self):
         if not hasattr(lom_editor, "safe_resolve"):
             self.skipTest("safe_resolve helper not exposed")
@@ -312,6 +344,119 @@ class TestRealSaves(unittest.TestCase):
             self.assertTrue(result.get("ok"),
                             "validate_doc failed for %s: %s" % (p.name, result))
 
+
+
+class TestNrbfTagsEdgeCases(unittest.TestCase):
+    def test_shared_string_element_preserved(self):
+        raw = lom_editor.build_demo_save_bytes("LegendSave")
+        doc = lom_editor.parse_nrbf(raw)
+        root = doc["byId"][doc["header"]["rootId"]]
+        tags_list = lom_editor._resolve(doc, lom_editor.get_field(doc, root, "Tags"))
+        tags_arr = lom_editor._resolve(doc, lom_editor.get_field(doc, tags_list, "_items"))
+        first_str = next(el for el in tags_arr["elements"] if isinstance(el, dict) and el.get("recordType") == lom_editor.T_STRING)
+        shared_text = first_str["value"]
+        ek_idx = root["classInfo"]["memberNames"].index("EndKey")
+        root["memberValues"][ek_idx] = {"recordType": lom_editor.T_MEMBERREF, "idRef": first_str["objectId"]}
+        doc["_dirty"] = True
+        seeded = lom_editor.serialize_nrbf(doc)
+
+        doc2 = lom_editor.parse_nrbf(seeded)
+        root2 = doc2["byId"][doc2["header"]["rootId"]]
+        lom_editor.set_string_list_field(doc2, root2, "Tags", ["lock"])
+        edited = lom_editor.serialize_nrbf(doc2)
+
+        doc3 = lom_editor.parse_nrbf(edited)
+        root3 = doc3["byId"][doc3["header"]["rootId"]]
+        self.assertEqual(lom_editor.get_string_list(doc3, lom_editor.get_field(doc3, root3, "Tags")), ["lock"])
+        ek_val = lom_editor.get_field(doc3, root3, "EndKey")
+        self.assertEqual(ek_val, shared_text)
+
+    def _build_pre60013_pair(self):
+        doc = lom_editor.parse_nrbf(lom_editor.build_demo_save_bytes("LegendSave"))
+        root = doc["byId"][doc["header"]["rootId"]]
+        tidx = root["classInfo"]["memberNames"].index("Tags")
+        root["classInfo"]["memberNames"].pop(tidx)
+        root["memberTypeInfo"].pop(tidx)
+        root["memberValues"].pop(tidx)
+        sib_oid = lom_editor._next_id(doc)
+        sib = {
+            "recordType": lom_editor.T_CLASSID,
+            "objectId": sib_oid,
+            "metadataId": root["classInfo"]["objectId"],
+            "memberValues": [dict(v) if isinstance(v, dict) else v for v in root["memberValues"]],
+        }
+        doc["byId"][sib_oid] = sib
+        lom_editor._insert_before_msgend(doc, sib)
+        doc["_dirty"] = True
+        return lom_editor.serialize_nrbf(doc), root["classInfo"]["objectId"], sib_oid
+
+    def test_pre60013_primary_with_sibling_class_with_id(self):
+        raw, prim_id, sib_id = self._build_pre60013_pair()
+        doc = lom_editor.parse_nrbf(raw)
+        lom_editor.set_string_list_field(doc, doc["byId"][prim_id], "Tags", ["girl7"])
+        out = lom_editor.serialize_nrbf(doc)
+        doc2 = lom_editor.parse_nrbf(out)
+        self.assertEqual(lom_editor.get_string_list(doc2, lom_editor.get_field(doc2, doc2["byId"][prim_id], "Tags")), ["girl7"])
+        self.assertIsNone(lom_editor.get_field(doc2, doc2["byId"][sib_id], "Tags"))
+
+    def test_pre60013_target_is_class_with_id(self):
+        raw, prim_id, sib_id = self._build_pre60013_pair()
+        doc = lom_editor.parse_nrbf(raw)
+        lom_editor.set_string_list_field(doc, doc["byId"][sib_id], "Tags", ["girl4"])
+        out = lom_editor.serialize_nrbf(doc)
+        doc2 = lom_editor.parse_nrbf(out)
+        self.assertEqual(lom_editor.get_string_list(doc2, lom_editor.get_field(doc2, doc2["byId"][sib_id], "Tags")), ["girl4"])
+        self.assertIsNone(lom_editor.get_field(doc2, doc2["byId"][prim_id], "Tags"))
+
+    def test_inline_array_shared_string_hoisted(self):
+        doc = lom_editor.parse_nrbf(lom_editor.build_demo_save_bytes("LegendSave"))
+        root = doc["byId"][doc["header"]["rootId"]]
+        tags_list = lom_editor._resolve(doc, lom_editor.get_field(doc, root, "Tags"))
+        tags_arr = lom_editor._resolve(doc, lom_editor.get_field(doc, tags_list, "_items"))
+        first_str = next(el for el in tags_arr["elements"] if isinstance(el, dict) and el.get("recordType") == lom_editor.T_STRING)
+        shared_text = first_str["value"]
+        # Move tags_arr inline into tags_list._items
+        doc["records"] = [r for r in doc["records"] if r is not tags_arr]
+        iidx = tags_list["classInfo"]["memberNames"].index("_items")
+        tags_list["memberValues"][iidx] = tags_arr
+        ek_idx = root["classInfo"]["memberNames"].index("EndKey")
+        root["memberValues"][ek_idx] = {"recordType": lom_editor.T_MEMBERREF, "idRef": first_str["objectId"]}
+        doc["_dirty"] = True
+        seeded = lom_editor.serialize_nrbf(doc)
+
+        doc2 = lom_editor.parse_nrbf(seeded)
+        root2 = doc2["byId"][doc2["header"]["rootId"]]
+        lom_editor.set_string_list_field(doc2, root2, "Tags", ["lock"])
+        edited = lom_editor.serialize_nrbf(doc2)
+
+        doc3 = lom_editor.parse_nrbf(edited)
+        root3 = doc3["byId"][doc3["header"]["rootId"]]
+        self.assertEqual(lom_editor.get_string_list(doc3, lom_editor.get_field(doc3, root3, "Tags")), ["lock"])
+        self.assertEqual(lom_editor.get_field(doc3, root3, "EndKey"), shared_text)
+
+    def test_inline_list_alias_hoisted(self):
+        doc = lom_editor.parse_nrbf(lom_editor.build_demo_save_bytes("LegendSave"))
+        root = doc["byId"][doc["header"]["rootId"]]
+        tags_list = lom_editor._resolve(doc, lom_editor.get_field(doc, root, "Tags"))
+        orig_tags = list(lom_editor.get_string_list(doc, tags_list))
+        doc["records"] = [r for r in doc["records"] if r is not tags_list]
+        tidx = root["classInfo"]["memberNames"].index("Tags")
+        root["memberValues"][tidx] = tags_list
+        root["classInfo"]["memberNames"].append("AliasTags")
+        root["memberTypeInfo"].append((lom_editor.BT_SYSCLASS, lom_editor.STRING_LIST_CLS))
+        root["memberValues"].append({"recordType": lom_editor.T_MEMBERREF, "idRef": tags_list["classInfo"]["objectId"]})
+        doc["_dirty"] = True
+        seeded = lom_editor.serialize_nrbf(doc)
+
+        doc2 = lom_editor.parse_nrbf(seeded)
+        root2 = doc2["byId"][doc2["header"]["rootId"]]
+        lom_editor.set_string_list_field(doc2, root2, "Tags", ["girl7"])
+        edited = lom_editor.serialize_nrbf(doc2)
+
+        doc3 = lom_editor.parse_nrbf(edited)
+        root3 = doc3["byId"][doc3["header"]["rootId"]]
+        self.assertEqual(lom_editor.get_string_list(doc3, lom_editor.get_field(doc3, root3, "Tags")), ["girl7"])
+        self.assertEqual(lom_editor.get_string_list(doc3, lom_editor.get_field(doc3, root3, "AliasTags")), orig_tags)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

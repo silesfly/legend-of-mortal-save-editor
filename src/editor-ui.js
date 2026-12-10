@@ -122,6 +122,7 @@
 
   function renderAll() {
     renderSummary();
+    renderTags();
     renderStats();
     renderRelationships();
     renderBooks();
@@ -178,6 +179,71 @@
     grid.innerHTML = items.map(([k, v]) => (
       '<div class="derived-item"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v == null ? '-' : v) + '</div></div>'
     )).join('');
+  }
+
+
+  // ---------- 꼬리표 (v1.0.6001.3+ SaveTagCollection) ----------
+  let tagGroupFilter = 'all';
+  function tagMetaById(id) {
+    const list = Array.isArray(Cat.saveTags) ? Cat.saveTags : [];
+    return list.find(t => t.id === id) || { id: id, name: id, group: 'etcs', groupName: '기타', bg: '#7b6b5d', fg: '#ffffff' };
+  }
+  function supportsTags(session) {
+    return !!(session && (session.kind === 'GameSave' || session.kind === 'AutoGameSave' || session.kind === 'LegendSave'));
+  }
+  function renderTags() {
+    const badge = $('#tags-count-badge');
+    const tabsEl = $('#tag-group-tabs');
+    const selEl = $('#tags-selected');
+    const catEl = $('#tags-catalog');
+    const legEl = $('#legend-tags-preview');
+    const maxTags = (Cat.meta && Cat.meta.maxTagCount) || 10;
+    const s = state.session;
+    const active = supportsTags(s) && Array.isArray(s.tags) ? s.tags : [];
+
+    if (badge) badge.textContent = active.length + ' / ' + maxTags;
+
+    if (legEl) {
+      if (!s || s.kind !== 'LegendSave') {
+        legEl.innerHTML = '<span class="empty">전설 세이브(Legend_001~060.dat)를 열면 꼬리표가 표시됩니다.</span>';
+      } else if (!active.length) {
+        legEl.innerHTML = '<span class="empty">설정된 꼬리표가 없습니다.</span>';
+      } else {
+        legEl.innerHTML = active.map(id => {
+          const m = tagMetaById(id);
+          return '<span class="tag-pill" style="background:' + esc(m.bg) + ';color:' + esc(m.fg) + '">' + esc(m.name) + '</span>';
+        }).join('');
+      }
+    }
+
+    if (!tabsEl || !selEl || !catEl) return;
+    if (!supportsTags(s)) {
+      tabsEl.innerHTML = '';
+      selEl.innerHTML = '<span class="empty">일반 · 자동 · 전설 세이브에서 꼬리표(최대 ' + maxTags + '개)를 편집할 수 있습니다.</span>';
+      catEl.innerHTML = '';
+      return;
+    }
+
+    const groups = Array.isArray(Cat.saveTagGroups) ? Cat.saveTagGroups : [];
+    tabsEl.innerHTML = '<button class="chip' + (tagGroupFilter === 'all' ? ' active' : '') + '" type="button" data-tag-group="all">전체 (' + (Array.isArray(Cat.saveTags) ? Cat.saveTags.length : 0) + ')</button>' +
+      groups.map(g => '<button class="chip' + (tagGroupFilter === g.id ? ' active' : '') + '" type="button" data-tag-group="' + esc(g.id) + '">' + esc(g.name) + ' (' + g.tags.length + ')</button>').join('');
+
+    if (!active.length) {
+      selEl.innerHTML = '<span class="empty">선택된 꼬리표가 없습니다. 아래에서 클릭해 추가하세요.</span>';
+    } else {
+      selEl.innerHTML = active.map(id => {
+        const m = tagMetaById(id);
+        return '<button class="tag-pill" type="button" data-tag-remove="' + esc(id) + '" style="background:' + esc(m.bg) + ';color:' + esc(m.fg) + '" title="' + esc(m.groupName) + '">' + esc(m.name) + ' <span class="tag-x">×</span></button>';
+      }).join('');
+    }
+
+    const allTags = Array.isArray(Cat.saveTags) ? Cat.saveTags : [];
+    const shown = tagGroupFilter === 'all' ? allTags : allTags.filter(t => t.group === tagGroupFilter);
+    catEl.innerHTML = shown.map(t => {
+      const isOn = active.includes(t.id);
+      const style = isOn ? ' style="background:' + esc(t.bg) + ';color:' + esc(t.fg) + '"' : '';
+      return '<button class="tag-chip' + (isOn ? ' active' : '') + '" type="button" data-tag-toggle="' + esc(t.id) + '" aria-pressed="' + (isOn ? 'true' : 'false') + '"' + style + '>' + esc(t.name) + '</button>';
+    }).join('');
   }
 
   // ---------- 능력치 ----------
@@ -649,6 +715,47 @@
       if (f) { f.state = t.checked ? 1 : 0; renderDiff(); }
     });
     $('#btn-unlock-all-lib')?.addEventListener('click', () => applyPresetId('unlock_all_library'));
+    on('#tag-group-tabs', '[data-tag-group]', 'click', (t) => {
+      tagGroupFilter = t.dataset.tagGroup || 'all';
+      renderTags();
+    });
+    on('#tags-selected', '[data-tag-remove]', 'click', (t) => {
+      if (!supportsTags(state.session)) return;
+      const id = t.dataset.tagRemove;
+      state.session.tags = (state.session.tags || []).filter(x => x !== id);
+      renderTags();
+      renderDiff();
+    });
+    on('#tags-catalog', '[data-tag-toggle]', 'click', (t) => {
+      if (!supportsTags(state.session)) return;
+      const id = t.dataset.tagToggle;
+      const maxTags = (Cat.meta && Cat.meta.maxTagCount) || 10;
+      const cur = Array.isArray(state.session.tags) ? state.session.tags.slice() : [];
+      const idx = cur.indexOf(id);
+      if (idx !== -1) {
+        cur.splice(idx, 1);
+      } else {
+        if (cur.length >= maxTags) {
+          toast('꼬리표는 최대 ' + maxTags + '개까지 선택할 수 있습니다.', 'warn');
+          return;
+        }
+        cur.push(id);
+      }
+      state.session.tags = cur;
+      renderTags();
+      renderDiff();
+    });
+    $('#btn-clear-tags')?.addEventListener('click', () => {
+      if (!supportsTags(state.session)) return;
+      state.session.tags = [];
+      renderTags();
+      renderDiff();
+      toast('꼬리표를 초기화했습니다.', 'ok');
+    });
+    $('#btn-edit-legend-tags')?.addEventListener('click', () => {
+      switchTab('summary');
+      $('#save-tags-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
     $('#btn-apply-legend')?.addEventListener('click', () => {
       if (!state.session || !state.session.legend) { toast('전설 세이브가 아닙니다.', 'warn'); return; }
       state.session.legend.endKey = $('#legend-end-key').value.trim();

@@ -403,7 +403,8 @@
   function trackId(doc, oid, rec) {
     if (oid !== undefined && oid !== null) {
       doc.byId[oid] = rec;
-      if (oid > 0 && oid >= doc._nextId) doc._nextId = oid + 1;
+      var absOid = oid < 0 ? -oid : oid;
+      if (absOid >= doc._nextId) doc._nextId = absOid + 1;
     }
   }
 
@@ -756,7 +757,7 @@
   // ─── Domain Adapters ─────────────────────────────────────────────────────
   function nextObjectId(doc) {
     var id = doc._nextId > 0 ? doc._nextId : 1;
-    while (doc.byId[id] || doc.classesById[id]) id++;
+    while (doc.byId[id] || doc.byId[-id] || doc.classesById[id] || doc.classesById[-id]) id++;
     doc._nextId = id + 1;
     return id;
   }
@@ -1093,6 +1094,247 @@
     return true;
   }
 
+
+  var STRING_LIST_CLS = 'System.Collections.Generic.List`1[[System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]]';
+
+  function makeLpObj(s) {
+    var str = String(s == null ? '' : s);
+    return { value: str, raw: utf8Encode(str), dirty: true };
+  }
+
+  function insertBeforeMessageEnd(doc, rec) {
+    if (!doc || !Array.isArray(doc.records)) return;
+    var idx = doc.records.length;
+    for (var i = doc.records.length - 1; i >= 0; i--) {
+      if (doc.records[i] && doc.records[i].recordType === REC.MessageEnd) {
+        idx = i;
+        break;
+      }
+    }
+    doc.records.splice(idx, 0, rec);
+  }
+
+  function countIdRefs(doc, targetId) {
+    var count = 0;
+    function walk(node) {
+      if (!node || typeof node !== 'object') return;
+      if (node.kind === 'ref' && node.idRef === targetId) {
+        count++;
+        return;
+      }
+      if (Array.isArray(node.memberValues)) {
+        for (var i = 0; i < node.memberValues.length; i++) walk(node.memberValues[i]);
+      }
+      if (Array.isArray(node.elements)) {
+        for (var j = 0; j < node.elements.length; j++) walk(node.elements[j]);
+      }
+    }
+    if (doc && Array.isArray(doc.records)) {
+      for (var r = 0; r < doc.records.length; r++) walk(doc.records[r]);
+    }
+    return count;
+  }
+
+  function getStringList(doc, listRec) {
+    var items = listGetItems(doc, listRec);
+    var out = [];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it || it.kind === 'null') continue;
+      if (it.kind === 'string' && typeof it.value === 'string') out.push(it.value);
+      else if (typeof it === 'string') out.push(it);
+    }
+    return out;
+  }
+
+  function setStringListField(doc, ownerRec, fieldName, values) {
+    var owner = resolveRef(doc, ownerRec);
+    if (!owner || owner.kind !== 'object') return false;
+    var cleaned = [];
+    var seen = {};
+    if (Array.isArray(values)) {
+      for (var i = 0; i < values.length; i++) {
+        var s = String(values[i] == null ? '' : values[i]).trim();
+        if (!s || seen[s]) continue;
+        seen[s] = true;
+        cleaned.push(s);
+      }
+    }
+    var meta = getClassMeta(doc, owner);
+    if (!meta || !meta.classInfo || !meta.memberTypeInfo) return false;
+    var names = getMemberNames(meta);
+    var idx = names.indexOf(fieldName);
+
+    function buildArrElements() {
+      var cap = cleaned.length === 0 ? 4 : Math.max(4, cleaned.length);
+      var slots = [];
+      for (var k = 0; k < cleaned.length; k++) slots.push(makeStringNode(doc, cleaned[k]));
+      while (slots.length < cap) slots.push(null);
+      return { length: cap, elements: compressArraySlots(slots) };
+    }
+
+    function createListRecords() {
+      var listOid = nextObjectId(doc);
+      var arrOid = nextObjectId(doc);
+      var built = buildArrElements();
+      var arrRec = {
+        recordType: REC.ArraySingleString,
+        kind: 'array',
+        objectId: arrOid,
+        length: built.length,
+        elements: built.elements
+      };
+      var listRec = {
+        recordType: REC.SystemClassWithMembersAndTypes,
+        kind: 'object',
+        objectId: listOid,
+        classInfo: {
+          objectId: listOid,
+          name: STRING_LIST_CLS,
+          nameObj: makeLpObj(STRING_LIST_CLS),
+          memberCount: 3,
+          memberNames: [makeLpObj('_items'), makeLpObj('_size'), makeLpObj('_version')]
+        },
+        memberTypeInfo: {
+          binaryTypes: [BT.StringArray, BT.Primitive, BT.Primitive],
+          additionalInfos: [null, { primitiveType: PT.Int32 }, { primitiveType: PT.Int32 }]
+        },
+        libraryId: null,
+        memberValues: [
+          { recordType: REC.MemberReference, kind: 'ref', idRef: arrOid },
+          { kind: 'prim', primType: PT.Int32, value: cleaned.length, dirty: true },
+          { kind: 'prim', primType: PT.Int32, value: Math.max(1, cleaned.length), dirty: true }
+        ]
+      };
+      doc.byId[arrOid] = arrRec;
+      doc.byId[listOid] = listRec;
+      doc.classesById[listOid] = listRec;
+      if (!doc.classesByName[STRING_LIST_CLS]) doc.classesByName[STRING_LIST_CLS] = listRec;
+      insertBeforeMessageEnd(doc, listRec);
+      insertBeforeMessageEnd(doc, arrRec);
+      return listOid;
+    }
+
+    function promoteClassWithId(rec, srcMeta) {
+      rec.recordType = srcMeta.recordType;
+      rec.classInfo = {
+        objectId: rec.objectId,
+        name: srcMeta.classInfo.name,
+        nameObj: makeLpObj(srcMeta.classInfo.name),
+        memberCount: srcMeta.classInfo.memberCount,
+        memberNames: srcMeta.classInfo.memberNames.slice()
+      };
+      rec.memberTypeInfo = {
+        binaryTypes: srcMeta.memberTypeInfo.binaryTypes.slice(),
+        additionalInfos: srcMeta.memberTypeInfo.additionalInfos.slice()
+      };
+      rec.libraryId = srcMeta.libraryId;
+      delete rec.metadataId;
+      doc.classesById[rec.objectId] = rec;
+    }
+
+    function detachClassMetadata(targetRec, targetMeta) {
+      if (targetRec !== targetMeta) {
+        promoteClassWithId(targetRec, targetMeta);
+        return;
+      }
+      var targetOid = targetRec.objectId;
+      function walkPromote(node) {
+        if (!node || typeof node !== 'object') return;
+        if (node !== targetRec && node.recordType === REC.ClassWithId && node.metadataId === targetOid) {
+          promoteClassWithId(node, targetRec);
+        }
+        if (Array.isArray(node.memberValues)) {
+          for (var i = 0; i < node.memberValues.length; i++) walkPromote(node.memberValues[i]);
+        }
+        if (Array.isArray(node.elements)) {
+          for (var j = 0; j < node.elements.length; j++) walkPromote(node.elements[j]);
+        }
+      }
+      if (doc && Array.isArray(doc.records)) {
+        for (var r = 0; r < doc.records.length; r++) walkPromote(doc.records[r]);
+      }
+    }
+
+    function hasReferencedArrayElement(arrRec) {
+      if (!arrRec || !Array.isArray(arrRec.elements)) return false;
+      for (var i = 0; i < arrRec.elements.length; i++) {
+        var el = arrRec.elements[i];
+        if (el && typeof el === 'object' && el.recordType === REC.BinaryObjectString && el.objectId && countIdRefs(doc, el.objectId) > 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    if (idx === -1) {
+      // Pre-v1.0.6001.3 save without Tags field: no-op if empty so untouched saves stay byte-identical
+      if (cleaned.length === 0) return true;
+      detachClassMetadata(owner, meta);
+      var newListId = createListRecords();
+      owner.classInfo.memberNames.push(makeLpObj(fieldName));
+      owner.classInfo.memberCount = owner.classInfo.memberNames.length;
+      owner.memberTypeInfo.binaryTypes.push(BT.SystemClass);
+      owner.memberTypeInfo.additionalInfos.push({ className: makeLpObj(STRING_LIST_CLS) });
+      owner.memberValues.push({ recordType: REC.MemberReference, kind: 'ref', idRef: newListId });
+      return true;
+    }
+
+    var curVal = owner.memberValues[idx];
+    var listIsInline = !!(curVal && curVal.kind !== 'ref' && curVal.kind !== 'null');
+    var listNode = resolveRef(doc, curVal);
+    var listOid = listNode && (listNode.objectId != null ? listNode.objectId : (listNode.classInfo ? listNode.classInfo.objectId : null));
+    var listRefLimit = listIsInline ? 0 : 1;
+    var listShared = !!(listNode && listNode.kind !== 'null' && listOid != null && countIdRefs(doc, listOid) > listRefLimit);
+    if (!listNode || listNode.kind === 'null' || listShared) {
+      if (!listNode || listNode.kind === 'null') {
+        if (cleaned.length === 0) return true;
+      }
+      if (listShared && listIsInline && doc.records.indexOf(listNode) === -1) {
+        insertBeforeMessageEnd(doc, listNode);
+      }
+      var createdId = createListRecords();
+      owner.memberValues[idx] = { recordType: REC.MemberReference, kind: 'ref', idRef: createdId };
+      return true;
+    }
+
+    // Existing List<string> record: preserve old ArraySingleString (hoisting if inline) when shared or elements referenced
+    var lfields = getObjFields(doc, listNode);
+    var arrRaw = lfields._items;
+    var arrIsInline = !!(arrRaw && arrRaw.kind !== 'ref' && arrRaw.kind !== 'null');
+    var arrNode = resolveRef(doc, arrRaw);
+    var arrRefLimit = arrIsInline ? 0 : 1;
+    var arrShared = !!(arrNode && arrNode.kind === 'array' && (countIdRefs(doc, arrNode.objectId) > arrRefLimit || hasReferencedArrayElement(arrNode)));
+    var built2 = buildArrElements();
+    if (arrNode && arrNode.kind === 'array' && !arrShared) {
+      arrNode.elements = built2.elements;
+      if (arrNode.lengths && arrNode.lengths.length > 0) arrNode.lengths[0] = built2.length;
+      else arrNode.length = built2.length;
+    } else {
+      if (arrShared && arrIsInline && doc.records.indexOf(arrNode) === -1) {
+        insertBeforeMessageEnd(doc, arrNode);
+      }
+      var freshArrId = nextObjectId(doc);
+      var freshArr = {
+        recordType: REC.ArraySingleString,
+        kind: 'array',
+        objectId: freshArrId,
+        length: built2.length,
+        elements: built2.elements
+      };
+      doc.byId[freshArrId] = freshArr;
+      insertBeforeMessageEnd(doc, freshArr);
+      var lmeta = getClassMeta(doc, listNode);
+      var itemsIdx = getMemberNames(lmeta).indexOf('_items');
+      if (itemsIdx !== -1) {
+        listNode.memberValues[itemsIdx] = { recordType: REC.MemberReference, kind: 'ref', idRef: freshArrId };
+      }
+    }
+    setFieldJs(doc, listNode, '_size', cleaned.length);
+    setFieldJs(doc, listNode, '_version', (getFieldJs(doc, listNode, '_version') | 0) + 1);
+    return true;
+  }
+
   function detectRootKind(doc) {
     var root = doc.rootRecord || doc.byId[doc.header.rootId];
     if (!root) return { kind: 'Unknown', rootRecord: null, gameSaveRecord: null };
@@ -1132,6 +1374,9 @@
     listGetItems: listGetItems,
     listAddItem: listAddItem,
     listRemoveAt: listRemoveAt,
+    getStringList: getStringList,
+    setStringListField: setStringListField,
+    STRING_LIST_CLS: STRING_LIST_CLS,
     detectRootKind: detectRootKind
   };
 });

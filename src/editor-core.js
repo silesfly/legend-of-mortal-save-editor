@@ -61,6 +61,8 @@
       library: indexArray(c.library, ['id']),
       enemyTeams: indexArray(c.enemyTeams, ['id']),
       flags: indexArray(c.flags, ['id', 'key']),
+      saveTags: indexArray(c.saveTags, ['id']),
+      saveTagGroups: indexArray(c.saveTagGroups, ['id']),
       raw: c
     };
     return _CAT_IDX;
@@ -247,7 +249,8 @@
       poisonUpgrades: mapUpgrade('PoisonUpgradeItem'),
       weaponUpgrades: mapUpgrade('WeaponUpgradeItem'),
       enemyTeams: enemyTeams,
-      eventFlags: eventFlags
+      eventFlags: eventFlags,
+      tags: NrbfCodec.getStringList(doc, readField(doc, gsRec, 'Tags'))
     };
   }
 
@@ -264,7 +267,7 @@
       meta: null, stats: null, relationships: null, books: null, miscs: null,
       specialItems: null, talents: null, battleSkills: null, poisonUpgrades: null,
       weaponUpgrades: null, enemyTeams: null, eventFlags: null,
-      legend: null, universe: null, snapshot: null
+      tags: null, legend: null, universe: null, snapshot: null
     };
 
     if (rk.kind === 'GameSave' || rk.kind === 'AutoGameSave') {
@@ -279,6 +282,7 @@
         endTitle: cEnd.name || ('결말 ' + endKey),
         storyCount: readListItems(doc, rk.rootRecord, 'Story').length
       };
+      session.tags = NrbfCodec.getStringList(doc, readField(doc, rk.rootRecord, 'Tags'));
     } else if (rk.kind === 'UniverseSave') {
       var u = {
         version: str(readField(doc, rk.rootRecord, 'Version'), ''),
@@ -308,7 +312,7 @@
   function flattenView(s) {
     var v = { kind: s.kind };
     var keys = ['meta', 'stats', 'relationships', 'books', 'miscs', 'specialItems', 'talents',
-      'battleSkills', 'poisonUpgrades', 'weaponUpgrades', 'enemyTeams', 'eventFlags', 'legend', 'universe'];
+      'battleSkills', 'poisonUpgrades', 'weaponUpgrades', 'enemyTeams', 'eventFlags', 'tags', 'legend', 'universe'];
     for (var i = 0; i < keys.length; i++) {
       if (s[keys[i]] != null) v[keys[i]] = clone(s[keys[i]]);
     }
@@ -355,6 +359,20 @@
       for (var i = 1; i <= 4; i++) {
         arr(u['library' + i]).forEach(function (it) {
           if (num(it.count) < 0) errors.push('도감 ' + it.title + ' 횟수는 0 이상이어야 합니다.');
+        });
+      }
+    }
+    if (session.kind === 'GameSave' || session.kind === 'AutoGameSave' || session.kind === 'LegendSave') {
+      if (Array.isArray(session.tags)) {
+        var maxTags = (Catalog && Catalog.meta && Catalog.meta.maxTagCount) || 10;
+        if (session.tags.length > maxTags) {
+          errors.push('꼬리표는 최대 ' + maxTags + '개까지 설정할 수 있습니다.');
+        }
+        var seenTags = {};
+        session.tags.forEach(function (t) {
+          if (typeof t !== 'string' || !t.trim()) errors.push('빈 꼬리표 값은 허용되지 않습니다.');
+          else if (seenTags[t]) warnings.push('중복된 꼬리표가 있습니다: ' + t);
+          else seenTags[t] = true;
         });
       }
     }
@@ -530,9 +548,15 @@
       syncListToDoc(doc, gs, 'WeaponUpgradeItem', session.weaponUpgrades, function (x) { return { Key: str(x.key), CurrentLevel: num(x.currentLevel), CurrentPoints: num(x.currentPoints), AlreadyDevelop: !!x.alreadyDevelop }; });
       syncListToDoc(doc, gs, 'EnemyTeams', session.enemyTeams, function (x) { return { Id: str(x.id), Level: num(x.level), People: num(x.people), Team: num(x.team), DefaultBattleHP: num(x.defaultBattleHP) }; });
       syncListToDoc(doc, gs, 'EventFlags', session.eventFlags, function (x) { return { Name: str(x.name), State: num(x.state) }; });
+      if (Array.isArray(session.tags) && JSON.stringify(session.tags) !== JSON.stringify(arr(session.snapshot && session.snapshot.tags))) {
+        NrbfCodec.setStringListField(doc, gs, 'Tags', session.tags);
+      }
     } else if (session.kind === 'LegendSave' && session.legend) {
       var curEnd = NrbfCodec.getFieldJs(doc, session.rootRecord, 'EndKey');
       if (curEnd !== session.legend.endKey) NrbfCodec.setFieldJs(doc, session.rootRecord, 'EndKey', str(session.legend.endKey));
+      if (Array.isArray(session.tags) && JSON.stringify(session.tags) !== JSON.stringify(arr(session.snapshot && session.snapshot.tags))) {
+        NrbfCodec.setStringListField(doc, session.rootRecord, 'Tags', session.tags);
+      }
     } else if (session.kind === 'UniverseSave' && session.universe) {
       LIST_SCHEMAS.LibrarySave = { cls: 'Mortal.Core.LibrarySave', key: 'Name', fields: ['Name', 'Count'] };
       for (var li = 1; li <= 4; li++) {
@@ -576,6 +600,11 @@
     if (a.weaponUpgrades || b.weaponUpgrades) diffArr('단조·암기', a.weaponUpgrades, b.weaponUpgrades, function (x) { return x.key; }, function (x) { return x.name || x.key; });
     if (a.enemyTeams || b.enemyTeams) diffArr('적 세력', a.enemyTeams, b.enemyTeams, function (x) { return x.id; }, function (x) { return x.name || x.id; });
     if (a.eventFlags || b.eventFlags) diffArr('이벤트 플래그', a.eventFlags, b.eventFlags, function (x) { return x.name; }, function (x) { return x.label || x.name; });
+    if (a.tags || b.tags) {
+      if (JSON.stringify(arr(a.tags)) !== JSON.stringify(arr(b.tags))) {
+        out.push({ section: '꼬리표', key: 'Tags', label: '세이브 꼬리표', before: arr(a.tags), after: arr(b.tags) });
+      }
+    }
     if (a.legend || b.legend) diffMap('전설 기록', a.legend, b.legend);
     if (a.universe || b.universe) {
       for (var li = 1; li <= 4; li++) {
@@ -609,6 +638,22 @@
         libraryId: libId || null,
         memberValues: mvals
       };
+    }
+    function mkStringList(strArr) {
+      var listId = nid();
+      var arrId = nid();
+      var padded = strArr.map(function (s) { return mkStr(s); });
+      while (padded.length < 4) padded.push(mkNull());
+      var arrRec = { recordType: REC.ArraySingleString, kind: 'array', objectId: arrId, length: padded.length, elements: padded };
+      var listRec = mkClass(
+        listId, NrbfCodec.STRING_LIST_CLS,
+        ['_items', '_size', '_version'],
+        [BT.StringArray, BT.Primitive, BT.Primitive],
+        [null, { primitiveType: PT.Int32 }, { primitiveType: PT.Int32 }],
+        [{ recordType: REC.MemberReference, kind: 'ref', idRef: arrId }, mkPrim(PT.Int32, strArr.length), mkPrim(PT.Int32, strArr.length)],
+        null
+      );
+      return { listRec: listRec, arrRec: arrRec, ref: { recordType: REC.MemberReference, kind: 'ref', idRef: listId } };
     }
     function mkList(elemCls, itemsArr) {
       var listId = nid();
@@ -647,6 +692,21 @@
       records.push({ recordType: REC.MessageEnd, kind: 'end' });
       return NrbfCodec.serializeNrbf({ header: records[0], records: records });
     }
+    if (kind === 'LegendSave') {
+      var lTags = mkStringList(['end', 'girl7']);
+      records.push(mkClass(
+        rootId, 'Mortal.Core.LegendSave',
+        ['TimeTick', 'EndKey', 'Story', 'Tags'],
+        [BT.Primitive, BT.String, BT.Object, BT.SystemClass],
+        [{ primitiveType: PT.Int64 }, null, null, { className: NrbfCodec.STRING_LIST_CLS }],
+        [mkPrim(PT.Int64, '638900000000000000'), mkStr('0001'), mkList('Mortal.Core.LegendStorySave', []), lTags.ref],
+        2
+      ));
+      records.push(lTags.listRec);
+      records.push(lTags.arrRec);
+      records.push({ recordType: REC.MessageEnd, kind: 'end' });
+      return NrbfCodec.serializeNrbf({ header: records[0], records: records });
+    }
 
     var statPairs = [
       ['money', 1000], ['life', 100], ['stamina', 80], ['dexterity', 60],
@@ -682,24 +742,25 @@
       'CurrentScene', 'CurrentSceneKey', 'CurrentEnemyTeamId',
       'BattleSkill_1', 'BattleSkill_2', 'BattleSkill_3', 'BattleSkill_4',
       'Stats', 'Relationships', 'Books', 'Miscs', 'SpecialItems',
-      'Talents', 'BattleSkills', 'PoisonUpgradeItem', 'WeaponUpgradeItem', 'EnemyTeams', 'EventFlags'
+      'Talents', 'BattleSkills', 'PoisonUpgradeItem', 'WeaponUpgradeItem', 'EnemyTeams', 'EventFlags', 'Tags'
     ];
+    var gsTags = mkStringList(['sister1', 'event1']);
     var gsBtypes = [
       BT.String, BT.Primitive, BT.Primitive, BT.Primitive,
       BT.Primitive, BT.Primitive, BT.Object, BT.Object,
       BT.String, BT.String, BT.String,
       BT.String, BT.String, BT.String, BT.String,
       BT.Object, BT.Object, BT.Object, BT.Object, BT.Object,
-      BT.Object, BT.Object, BT.Object, BT.Object, BT.Object, BT.Object
+      BT.Object, BT.Object, BT.Object, BT.Object, BT.Object, BT.Object, BT.SystemClass
     ];
     var gsAinfos = [
       null, { primitiveType: PT.Int64 }, { primitiveType: PT.Boolean }, { primitiveType: PT.Boolean },
       { primitiveType: PT.Int32 }, { primitiveType: PT.Int32 }, null, null,
       null, null, null, null, null, null, null,
-      null, null, null, null, null, null, null, null, null, null, null
+      null, null, null, null, null, null, null, null, null, null, null, { className: NrbfCodec.STRING_LIST_CLS }
     ];
     var gsVals = [
-      mkStr('release_1.0.3300.6'), mkPrim(PT.Int64, '638867147073222530'), mkPrim(PT.Boolean, false), mkPrim(PT.Boolean, false),
+      mkStr('1.0.6001.4'), mkPrim(PT.Int64, '638900000000000000'), mkPrim(PT.Boolean, false), mkPrim(PT.Boolean, false),
       mkPrim(PT.Int32, 1), mkPrim(PT.Int32, 4), stageEnum, envEnum,
       mkStr('Free'), mkStr('1100_01'), mkStr('001'),
       mkStr('player_1'), mkStr(''), mkStr(''), mkStr(''),
@@ -713,9 +774,12 @@
       mkList('Mortal.Core.UpgradeItemSave', pUpItems),
       mkList('Mortal.Core.UpgradeItemSave', wUpItems),
       mkList('Mortal.Core.EnemyTeamSave', etItems),
-      mkList('Mortal.Core.EventFlagSave', efItems)
+      mkList('Mortal.Core.EventFlagSave', efItems),
+      gsTags.ref
     ];
     records.push(mkClass(rootId, 'Mortal.Core.GameSave', gsNames, gsBtypes, gsAinfos, gsVals, 2));
+    records.push(gsTags.listRec);
+    records.push(gsTags.arrRec);
     records.push({ recordType: REC.MessageEnd, kind: 'end' });
     return NrbfCodec.serializeNrbf({ header: records[0], records: records });
   }

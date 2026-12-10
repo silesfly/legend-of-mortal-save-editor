@@ -281,8 +281,8 @@ def parse_nrbf(raw: bytes) -> Dict[str, Any]:
 
     def track(oid: int, rec: Dict[str, Any]) -> None:
         doc["byId"][oid] = rec
-        if oid > 0 and oid >= doc["nextObjectId"]:
-            doc["nextObjectId"] = oid + 1
+        if abs(oid) >= doc["nextObjectId"]:
+            doc["nextObjectId"] = abs(oid) + 1
 
     def read_array_elems(total: int) -> List[Any]:
         elems: List[Any] = []
@@ -740,6 +740,218 @@ def list_upsert(doc: Dict[str, Any], list_rec: Any, class_name: str, key_field: 
     return new_rec
 
 
+
+STRING_LIST_CLS = (
+    "System.Collections.Generic.List`1[["
+    "System.String, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]]"
+)
+MAX_SAVE_TAGS = 10
+
+
+def _next_id(doc: Dict[str, Any]) -> int:
+    oid = int(doc.get("nextObjectId") or 1)
+    while oid in doc["byId"] or (-oid) in doc["byId"] or oid in doc["classesById"] or (-oid) in doc["classesById"]:
+        oid += 1
+    doc["nextObjectId"] = oid + 1
+    return oid
+
+
+def _insert_before_msgend(doc: Dict[str, Any], rec: Dict[str, Any]) -> None:
+    recs = doc["records"]
+    idx = len(recs)
+    for i in range(len(recs) - 1, -1, -1):
+        if isinstance(recs[i], dict) and recs[i].get("recordType") == T_MSGEND:
+            idx = i
+            break
+    recs.insert(idx, rec)
+
+
+def _count_id_refs(doc: Dict[str, Any], target_id: int) -> int:
+    count = 0
+    stack: List[Any] = list(doc.get("records") or [])
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if cur.get("recordType") == T_MEMBERREF and cur.get("idRef") == target_id:
+                count += 1
+                continue
+            if "memberValues" in cur:
+                stack.extend(cur["memberValues"])
+            if "elements" in cur:
+                stack.extend(cur["elements"])
+    return count
+
+
+def get_string_list(doc: Dict[str, Any], list_rec: Any) -> List[str]:
+    lr = _resolve(doc, list_rec)
+    if not isinstance(lr, dict):
+        return []
+    size = get_field(doc, lr, "_size") or 0
+    arr = _resolve(doc, get_field(doc, lr, "_items"))
+    if not isinstance(arr, dict) or "elements" not in arr:
+        return []
+    slots = _expand_slots(arr["elements"])
+    out: List[str] = []
+    for i in range(min(size, len(slots))):
+        item = _resolve(doc, slots[i])
+        if isinstance(item, dict) and item.get("recordType") == T_STRING:
+            out.append(str(item.get("value", "")))
+        elif isinstance(item, str):
+            out.append(item)
+    return out
+
+
+def set_string_list_field(doc: Dict[str, Any], owner_rec: Any, field_name: str, values: List[str]) -> bool:
+    owner = _resolve(doc, owner_rec)
+    if not isinstance(owner, dict) or "memberValues" not in owner:
+        return False
+    cleaned: List[str] = []
+    seen = set()
+    for v in values or []:
+        s = str(v).strip()
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+
+    meta = _class_meta(doc, owner)
+    names = meta["classInfo"]["memberNames"]
+
+    def build_arr_elements() -> Tuple[int, List[Any]]:
+        cap = max(4, len(cleaned))
+        slots: List[Any] = []
+        for s in cleaned:
+            soid = _next_id(doc)
+            snode = {"recordType": T_STRING, "objectId": soid, "value": s}
+            doc["byId"][soid] = snode
+            slots.append(snode)
+        while len(slots) < cap:
+            slots.append(None)
+        return cap, _compress_slots(slots)
+
+    def create_list_records() -> int:
+        loid = _next_id(doc)
+        aoid = _next_id(doc)
+        cap, elems = build_arr_elements()
+        arr_rec = {"recordType": T_ARRSTR, "objectId": aoid, "length": cap, "elements": elems}
+        list_rec = {
+            "recordType": T_SYSANDT,
+            "classInfo": {"objectId": loid, "name": STRING_LIST_CLS, "memberNames": ["_items", "_size", "_version"]},
+            "memberTypeInfo": [(BT_STRINGARR, None), (BT_PRIMITIVE, PT_INT32), (BT_PRIMITIVE, PT_INT32)],
+            "libraryId": None,
+            "memberValues": [{"recordType": T_MEMBERREF, "idRef": aoid}, len(cleaned), max(1, len(cleaned))],
+        }
+        doc["byId"][aoid] = arr_rec
+        doc["byId"][loid] = list_rec
+        doc["classesById"][loid] = list_rec
+        doc["classesByName"].setdefault(STRING_LIST_CLS, list_rec)
+        _insert_before_msgend(doc, list_rec)
+        _insert_before_msgend(doc, arr_rec)
+        return loid
+
+    def promote_class_with_id(rec: Dict[str, Any], src_meta: Dict[str, Any]) -> None:
+        oid = rec["objectId"]
+        rec["recordType"] = src_meta["recordType"]
+        rec["classInfo"] = {
+            "objectId": oid,
+            "name": src_meta["classInfo"]["name"],
+            "memberNames": list(src_meta["classInfo"]["memberNames"]),
+        }
+        rec["memberTypeInfo"] = list(src_meta["memberTypeInfo"])
+        rec["libraryId"] = src_meta.get("libraryId")
+        rec.pop("metadataId", None)
+        rec.pop("objectId", None)
+        doc["classesById"][oid] = rec
+
+    def detach_class_metadata(target_rec: Dict[str, Any], target_meta: Dict[str, Any]) -> None:
+        if target_rec is not target_meta:
+            promote_class_with_id(target_rec, target_meta)
+            return
+        target_oid = target_rec["classInfo"]["objectId"]
+        stack: List[Any] = list(doc.get("records") or [])
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                if cur is not target_rec and cur.get("recordType") == T_CLASSID and cur.get("metadataId") == target_oid:
+                    promote_class_with_id(cur, target_rec)
+                if "memberValues" in cur:
+                    stack.extend(cur["memberValues"])
+                if "elements" in cur:
+                    stack.extend(cur["elements"])
+
+    def has_referenced_array_element(arr_rec: Dict[str, Any]) -> bool:
+        for el in arr_rec.get("elements") or []:
+            if isinstance(el, dict) and el.get("recordType") == T_STRING:
+                soid = el.get("objectId")
+                if soid is not None and _count_id_refs(doc, soid) > 0:
+                    return True
+        return False
+
+    if field_name not in names:
+        if not cleaned:
+            return True
+        detach_class_metadata(owner, meta)
+        loid = create_list_records()
+        owner["classInfo"]["memberNames"].append(field_name)
+        owner["memberTypeInfo"].append((BT_SYSCLASS, STRING_LIST_CLS))
+        owner["memberValues"].append({"recordType": T_MEMBERREF, "idRef": loid})
+        doc["_dirty"] = True
+        return True
+
+    idx = names.index(field_name)
+    cur_val = owner["memberValues"][idx]
+    lr_is_inline = isinstance(cur_val, dict) and cur_val.get("recordType") not in (T_MEMBERREF, T_NULL)
+    lr = _resolve(doc, cur_val)
+    lr_oid = None
+    if isinstance(lr, dict):
+        lr_oid = lr.get("objectId") if "objectId" in lr else (lr.get("classInfo") or {}).get("objectId")
+    lr_ref_limit = 0 if lr_is_inline else 1
+    lr_shared = isinstance(lr, dict) and lr.get("recordType") != T_NULL and lr_oid is not None and _count_id_refs(doc, lr_oid) > lr_ref_limit
+    if not isinstance(lr, dict) or lr.get("recordType") == T_NULL or lr_shared:
+        if not isinstance(lr, dict) or lr.get("recordType") == T_NULL:
+            if not cleaned:
+                return True
+        if lr_shared and lr_is_inline and lr not in doc["records"]:
+            _insert_before_msgend(doc, lr)
+        loid = create_list_records()
+        owner["memberValues"][idx] = {"recordType": T_MEMBERREF, "idRef": loid}
+        doc["_dirty"] = True
+        return True
+
+    lmeta = _class_meta(doc, lr)
+    iidx = lmeta["classInfo"]["memberNames"].index("_items")
+    arr_raw = lr["memberValues"][iidx]
+    arr_is_inline = isinstance(arr_raw, dict) and arr_raw.get("recordType") not in (T_MEMBERREF, T_NULL)
+    arr = _resolve(doc, arr_raw)
+    arr_ref_limit = 0 if arr_is_inline else 1
+    arr_shared = (
+        isinstance(arr, dict)
+        and "elements" in arr
+        and (_count_id_refs(doc, arr.get("objectId", -1)) > arr_ref_limit or has_referenced_array_element(arr))
+    )
+    cap, elems = build_arr_elements()
+    if isinstance(arr, dict) and "elements" in arr and not arr_shared:
+        arr["elements"] = elems
+        if arr.get("lengths"):
+            arr["lengths"][0] = cap
+        else:
+            arr["length"] = cap
+    else:
+        if arr_shared and arr_is_inline and arr not in doc["records"]:
+            _insert_before_msgend(doc, arr)
+        aoid = _next_id(doc)
+        fresh_arr = {"recordType": T_ARRSTR, "objectId": aoid, "length": cap, "elements": elems}
+        doc["byId"][aoid] = fresh_arr
+        _insert_before_msgend(doc, fresh_arr)
+        lmeta = _class_meta(doc, lr)
+        iidx = lmeta["classInfo"]["memberNames"].index("_items")
+        lr["memberValues"][iidx] = {"recordType": T_MEMBERREF, "idRef": aoid}
+
+    set_field(doc, lr, "_size", len(cleaned))
+    set_field(doc, lr, "_version", (get_field(doc, lr, "_version") or 0) + 1)
+    doc["_dirty"] = True
+    return True
+
+
 def detect_root_kind(doc: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     root = doc["byId"].get(doc["header"]["rootId"])
     if not root:
@@ -803,6 +1015,7 @@ def summarize_doc(doc: Dict[str, Any], path: str, raw: bytes) -> Dict[str, Any]:
         "currentStage": get_field(doc, game, "CurrentStage") if game else None,
         "slot": get_field(doc, root, "Slot") if kind == "AutoGameSave" else None,
         "endKey": get_field(doc, root, "EndKey") if kind == "LegendSave" else None,
+        "tags": get_string_list(doc, get_field(doc, game or root, "Tags")) if (game or kind == "LegendSave") else [],
         "stats": {k: stats.get(k) for k in _STAT_SUMMARY_KEYS if k in stats},
         "counts": counts,
         "trailingBytesCount": doc["trailingBytesCount"],
@@ -852,6 +1065,11 @@ def validate_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
                 problems.append(f"문파 자산 범위 초과: {v}")
             if k == "contribution" and not (-200 <= v <= 200):
                 problems.append(f"공헌도 범위 초과: {v}")
+
+    if game is not None or kind == "LegendSave":
+        tags = get_string_list(doc, get_field(doc, game or root, "Tags"))
+        if len(tags) > MAX_SAVE_TAGS:
+            problems.append(f"꼬리표 개수 초과({len(tags)}/{MAX_SAVE_TAGS})")
 
     return {
         "ok": len(problems) == 0,
@@ -904,7 +1122,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def apply_domain_edits(doc: Dict[str, Any], presets: List[str], stat_pairs: List[str], money: Optional[int]) -> None:
+def apply_domain_edits(doc: Dict[str, Any], presets: List[str], stat_pairs: List[str], money: Optional[int], tags: Optional[List[str]] = None) -> None:
     kind, root, game = detect_root_kind(doc)
     merged_stats: Dict[str, int] = {}
     max_rel = False
@@ -945,6 +1163,8 @@ def apply_domain_edits(doc: Dict[str, Any], presets: List[str], stat_pairs: List
             for item in list_get_items(doc, lrec):
                 if (get_field(doc, item, "Count") or 0) < 1:
                     set_field(doc, item, "Count", 1)
+    if tags is not None and (game is not None or kind == "LegendSave"):
+        set_string_list_field(doc, game or root, "Tags", tags)
 
 
 def build_demo_save_bytes(kind: str = "GameSave") -> bytes:
@@ -989,7 +1209,23 @@ def build_demo_save_bytes(kind: str = "GameSave") -> bytes:
     ]
     root_id = nid()  # 1
 
-    if kind == "UniverseSave":
+    if kind == "LegendSave":
+        tag_lid, tag_aid = nid(), nid()
+        tag_arr = {"recordType": T_ARRSTR, "objectId": tag_aid, "length": 4, "elements": [mk_str("end"), mk_str("girl7"), {"recordType": T_NULL256, "$nulls": 2}]}
+        tag_list = mk_class(
+            tag_lid, STRING_LIST_CLS, ["_items", "_size", "_version"],
+            [(BT_STRINGARR, None), (BT_PRIMITIVE, PT_INT32), (BT_PRIMITIVE, PT_INT32)],
+            [{"recordType": T_MEMBERREF, "idRef": tag_aid}, 2, 2], lib=None,
+        )
+        records.append(mk_class(
+            root_id, "Mortal.Core.LegendSave",
+            ["TimeTick", "EndKey", "Story", "Tags"],
+            [(BT_PRIMITIVE, PT_INT64), (BT_STRING, None), (BT_OBJECT, None), (BT_SYSCLASS, STRING_LIST_CLS)],
+            [638900000000000000, mk_str("0001"), mk_list("Mortal.Core.LegendStorySave", []), {"recordType": T_MEMBERREF, "idRef": tag_lid}],
+        ))
+        records.append(tag_list)
+        records.append(tag_arr)
+    elif kind == "UniverseSave":
         l1 = mk_list("Mortal.Core.LibrarySave", [mk_class(nid(), "Mortal.Core.LibrarySave", ["Name", "Count"], [(BT_STRING, None), (BT_PRIMITIVE, PT_INT32)], [mk_str("10000"), 1])])
         l2 = mk_list("Mortal.Core.LibrarySave", [mk_class(nid(), "Mortal.Core.LibrarySave", ["Name", "Count"], [(BT_STRING, None), (BT_PRIMITIVE, PT_INT32)], [mk_str("20000"), 0])])
         l3 = mk_list("Mortal.Core.LibrarySave", [])
@@ -1016,23 +1252,34 @@ def build_demo_save_bytes(kind: str = "GameSave") -> bytes:
         ]
         stage_enum = mk_class(nid(), "Mortal.Core.MonthStageType", ["value__"], [(BT_PRIMITIVE, PT_INT32)], [1])
         env_enum = mk_class(nid(), "Mortal.Core.DayEnvironmentType", ["value__"], [(BT_PRIMITIVE, PT_INT32)], [1])
+        tag_lid, tag_aid = nid(), nid()
+        tag_vals = [mk_str("sister1"), mk_str("event1"), {"recordType": T_NULL256, "$nulls": 2}]
+        tag_arr = {"recordType": T_ARRSTR, "objectId": tag_aid, "length": 4, "elements": tag_vals}
+        tag_list = mk_class(
+            tag_lid, STRING_LIST_CLS, ["_items", "_size", "_version"],
+            [(BT_STRINGARR, None), (BT_PRIMITIVE, PT_INT32), (BT_PRIMITIVE, PT_INT32)],
+            [{"recordType": T_MEMBERREF, "idRef": tag_aid}, 2, 2], lib=None,
+        )
         records.append(mk_class(
             root_id, "Mortal.Core.GameSave",
             ["Version", "TimeTick", "IsDemo", "NewGamePlus", "CurrentYear", "CurrentMonth", "CurrentStage", "CurrentDayEnvironment",
-             "CurrentScene", "CurrentSceneKey", "Stats", "Relationships", "Books", "Miscs", "SpecialItems", "Talents"],
+             "CurrentScene", "CurrentSceneKey", "Stats", "Relationships", "Books", "Miscs", "SpecialItems", "Talents", "Tags"],
             [(BT_STRING, None), (BT_PRIMITIVE, PT_INT64), (BT_PRIMITIVE, PT_BOOLEAN), (BT_PRIMITIVE, PT_BOOLEAN),
              (BT_PRIMITIVE, PT_INT32), (BT_PRIMITIVE, PT_INT32), (BT_OBJECT, None), (BT_OBJECT, None),
              (BT_STRING, None), (BT_STRING, None), (BT_OBJECT, None), (BT_OBJECT, None),
-             (BT_OBJECT, None), (BT_OBJECT, None), (BT_OBJECT, None), (BT_OBJECT, None)],
-            [mk_str("release_1.0.3300.6"), 638867147073222530, False, False, 1, 4, stage_enum, env_enum,
+             (BT_OBJECT, None), (BT_OBJECT, None), (BT_OBJECT, None), (BT_OBJECT, None), (BT_SYSCLASS, STRING_LIST_CLS)],
+            [mk_str("1.0.6001.4"), 638900000000000000, False, False, 1, 4, stage_enum, env_enum,
              mk_str("Free"), mk_str("1100_01"),
              mk_list("Mortal.Core.StatSave", stat_items),
              mk_list("Mortal.Core.RelationshipSave", rel_items),
              mk_list("Mortal.Core.BookSave", []),
              mk_list("Mortal.Core.MiscSave", []),
              mk_list("Mortal.Core.SpecialItemSave", []),
-             mk_list("Mortal.Core.TalentSave", [])],
+             mk_list("Mortal.Core.TalentSave", []),
+             {"recordType": T_MEMBERREF, "idRef": tag_lid}],
         ))
+        records.append(tag_list)
+        records.append(tag_arr)
 
     records.append({"recordType": T_MSGEND})
     return serialize_nrbf({"records": records, "_dirty": True})
@@ -1043,7 +1290,7 @@ def build_demo_save_bytes(kind: str = "GameSave") -> bytes:
 # ---------------------------------------------------------------------------
 
 _RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
-_SAVE_NAME_RE = re.compile(r"^(Save_0(?:0[1-9]|1[0-9]|20)\.dat|Save_FastSave_QQ\.dat|Save_auto\w*\.dat|Legend_\d+\.dat|Save_universe\.dat)$")
+_SAVE_NAME_RE = re.compile(r"^(Save_(?:0(?:0[1-9]|[1-9]\d)|100)\.dat|Save_FastSave_QQ\.dat|Save_auto\w*\.dat|Legend_(?:0(?:0[1-9]|[1-5]\d)|060|\d+)\.dat|Save_universe\.dat)$")
 
 
 def _has_invalid_colon(path: str) -> bool:
@@ -1183,7 +1430,7 @@ def discover(root: Optional[str] = None) -> Dict[str, Any]:
     return {"root": os.path.abspath(target), "found": len(slots), "slots": slots}
 
 
-def do_edit(file_path: str, presets: List[str], stat_pairs: List[str], money: Optional[int], dry_run: bool) -> Dict[str, Any]:
+def do_edit(file_path: str, presets: List[str], stat_pairs: List[str], money: Optional[int], dry_run: bool, tags: Optional[List[str]] = None) -> Dict[str, Any]:
     if game_running():
         raise GameRunningError("활협전 게임 프로세스가 실행 중이므로 저장을 차단했습니다.")
     safe = safe_resolve(file_path, allow_write_only_dat=True)
@@ -1193,7 +1440,7 @@ def do_edit(file_path: str, presets: List[str], stat_pairs: List[str], money: Op
     if not val1["ok"]:
         raise ValueError("편집 전 세이브 검증 실패: " + "; ".join(val1["problems"]))
 
-    apply_domain_edits(doc, presets, stat_pairs, money)
+    apply_domain_edits(doc, presets, stat_pairs, money, tags=tags)
     new_raw = serialize_nrbf(doc)
     doc2 = parse_nrbf(new_raw)
     val2 = validate_doc(doc2)
@@ -1226,7 +1473,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "LomEditor/1.0"
+    server_version = "LomEditor/1.0.2"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -1346,7 +1593,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(404, {"error": "존재하지 않는 경로입니다."})
 
     def _serve_index(self) -> None:
-        html_path = ROOT_DIR / "dist" / "LegendOfMortalSaveEditor-v1.0.1.html"
+        html_path = ROOT_DIR / "dist" / "LegendOfMortalSaveEditor-v1.0.2.html"
         if not html_path.is_file():
             html_path = ROOT_DIR / "src" / "editor-page.html"
         content = html_path.read_text(encoding="utf-8") if html_path.is_file() else "<html><head></head><body><h1>HTML 없음</h1></body></html>"
@@ -1409,7 +1656,8 @@ def cmd_presets(_args: argparse.Namespace) -> int:
 
 def cmd_edit(args: argparse.Namespace) -> int:
     try:
-        res = do_edit(args.file, args.preset, args.stat, args.money, args.dry_run)
+        parsed_tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags is not None else None
+        res = do_edit(args.file, args.preset, args.stat, args.money, args.dry_run, tags=parsed_tags)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     except GameRunningError as e:
@@ -1446,7 +1694,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     d = sub.add_parser("inspect", help="세이브 요약 및 검증"); d.add_argument("file"); d.add_argument("--json", action="store_true"); d.set_defaults(func=cmd_inspect)
     d = sub.add_parser("validate", help="세이브 불변식 검증"); d.add_argument("file"); d.set_defaults(func=cmd_validate)
     d = sub.add_parser("presets", help="지원 프리셋 목록"); d.set_defaults(func=cmd_presets)
-    d = sub.add_parser("edit", help="세이브 편집 및 안전 백업"); d.add_argument("file"); d.add_argument("--preset", action="append", default=[]); d.add_argument("--stat", action="append", default=[]); d.add_argument("--money", type=int, default=None); d.add_argument("--dry-run", action="store_true"); d.set_defaults(func=cmd_edit)
+    d = sub.add_parser("edit", help="세이브 편집 및 안전 백업"); d.add_argument("file"); d.add_argument("--preset", action="append", default=[]); d.add_argument("--stat", action="append", default=[]); d.add_argument("--money", type=int, default=None); d.add_argument("--tags", default=None, help="쉼표 구분 꼬리표 목록(최대 10개, 빈 문자열 시 초기화)"); d.add_argument("--dry-run", action="store_true"); d.set_defaults(func=cmd_edit)
     d = sub.add_parser("serve", help="루프백 웹 서버 실행"); d.add_argument("--port", type=int, default=0); d.add_argument("--root", default=None); d.add_argument("--no-browser", action="store_true"); d.set_defaults(func=cmd_serve)
     args = p.parse_args(argv)
     return int(args.func(args))

@@ -24,6 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = "/home/jiyoung/workspace/무협위키/.local/graph/legend-of-mortal-data"
 DB_PATH = os.path.join(DATA_DIR, "extracted_db.json")
 KO_PATH = os.path.join(DATA_DIR, "ko_ui_terms.json")
+SAVE_TAG_COLLECTION_PATH = os.path.join(DATA_DIR, "v1.0.6001.4", "diff_out", "save_tag_collection.json")
 CORPUS_DIR = "/home/jiyoung/workspace/무협위키/games/legend-of-mortal/corpus"
 COMPANION_PATH = os.path.join(CORPUS_DIR, "companion-dashboard.json")
 OUTPUT_PATH = os.path.join(ROOT, "src", "catalog-data.js")
@@ -541,6 +542,64 @@ def build_flags(db: Dict[str, Any], ko: KoDict) -> List[Dict[str, Any]]:
     return out
 
 
+
+def build_save_tags_and_groups(ko: KoDict) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    """v1.0.6001.3+ SaveTagCollection(7개 그룹 · 78개 공식 꼬리표 · 최대 10개) 추출."""
+    max_tag_count = 10
+    groups_out: List[Dict[str, Any]] = []
+    tags_out: List[Dict[str, Any]] = []
+    seen_tags = set()
+
+    if os.path.isfile(SAVE_TAG_COLLECTION_PATH):
+        col = load_json(SAVE_TAG_COLLECTION_PATH)
+        max_tag_count = to_int(col.get("maxTagCount"), 10) or 10
+        for g in col.get("groups", []):
+            gid = str(g.get("key") or "").strip()
+            if not gid:
+                continue
+            gname = ko.get("SaveTagGroup/" + gid) or fallback_name("꼬리표 그룹", gid)
+            bg = str(g.get("color") or g.get("bg") or "#666666")
+            fg = str(g.get("textColor") or g.get("fg") or "#ffffff")
+            tag_ids: List[str] = []
+            for t in g.get("tags", []):
+                tid = str(t.get("key") or "").strip()
+                if not tid or tid in seen_tags:
+                    continue
+                seen_tags.add(tid)
+                tname = ko.get("SaveTag/" + tid) or fallback_name("꼬리표", tid)
+                tag_ids.append(tid)
+                tags_out.append({
+                    "id": tid,
+                    "name": tname,
+                    "group": gid,
+                    "groupName": gname,
+                    "bg": bg,
+                    "fg": fg,
+                })
+            groups_out.append({
+                "id": gid,
+                "name": gname,
+                "bg": bg,
+                "fg": fg,
+                "tags": tag_ids,
+            })
+
+    # Fallback: include any SaveTag/* keys from ko_ui_terms.json not yet seen
+    for tid in ko.collect_ids("SaveTag/"):
+        if tid in seen_tags:
+            continue
+        seen_tags.add(tid)
+        tags_out.append({
+            "id": tid,
+            "name": ko.get("SaveTag/" + tid) or fallback_name("꼬리표", tid),
+            "group": "etcs",
+            "groupName": ko.get("SaveTagGroup/etcs") or "기타",
+            "bg": "#a1a1a1",
+            "fg": "#ffffff",
+        })
+    return groups_out, tags_out, max_tag_count
+
+
 def verify_catalog_text(js_text: str) -> Tuple[List[str], List[str], List[str]]:
     return HANZI_RE.findall(js_text), KANA_RE.findall(js_text), URL_RE.findall(js_text)
 
@@ -571,8 +630,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.check_only:
         db = load_json(DB_PATH)
         ko = KoDict(load_json(KO_PATH))
+        save_tag_groups, save_tags, max_tag_count = build_save_tags_and_groups(ko)
         catalog = {
-            "meta": {"title": "활협전", "appId": 1859910},
+            "meta": {
+                "title": "활협전",
+                "appId": 1859910,
+                "gameVersion": "1.0.6001.4",
+                "manualSlotCount": 100,
+                "legendSlotCount": 60,
+                "maxTagCount": max_tag_count,
+            },
             "stats": build_stats(ko),
             "relationships": build_relationships(db, ko),
             "books": build_books(db, ko),
@@ -584,6 +651,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "library": build_library(db, ko),
             "enemyTeams": build_enemy_teams(db, ko),
             "flags": build_flags(db, ko),
+            "saveTagGroups": save_tag_groups,
+            "saveTags": save_tags,
         }
         payload = json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
         js = (
